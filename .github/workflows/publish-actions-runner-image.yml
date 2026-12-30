@@ -7,15 +7,12 @@ on:
       - ".github/workflows/publish-actions-runner-image.yml"
     branches:
       - master
-  schedule:
-    - cron: "0 0 * * *" # Run every day at midnight
 
 env:
   REGISTRY: ghcr.io
   IMAGE_NAME: ${{ github.repository_owner }}/actions-runner
 
-# Serialise runs so the scheduled and push-triggered builds can't race on the
-# shared :staging candidate tag.
+# Serialise runs so two builds can't race on the shared :staging candidate tag.
 concurrency:
   group: publish-actions-runner-image
   cancel-in-progress: false
@@ -32,10 +29,10 @@ jobs:
       attestations: write # store the provenance attestation
     outputs:
       published: ${{ steps.promote.outcome == 'success' }}
-      tag: ${{ steps.fetch_release.outputs.upstream_release }}
+      tag: ${{ steps.release.outputs.tag }}
     steps:
       - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
           persist-credentials: false
       - name: Set up QEMU #emulation support with QEMU to be able to build against more platforms.
@@ -48,46 +45,24 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      # gh api authenticates with GITHUB_TOKEN (no shared per-IP rate limit) and
-      # exits non-zero on HTTP errors, so it is never piped. The regex guard
-      # fails the job instead of building a bogus tag such as `null`.
-      - name: Fetch latest release from upstream
-        id: fetch_release
-        env:
-          GH_TOKEN: ${{ github.token }}
+      # Dependabot bumps the base image in the Dockerfile, so that line is the one
+      # place that decides which runner release we build. The regex guard fails the
+      # job when the base is not pinned to a release and a digest.
+      - name: Read the runner release from the Dockerfile
+        id: release
         run: |
-          latest_release=$(gh api repos/actions/runner/releases/latest --jq .tag_name)
-          echo "Latest upstream release: $latest_release"
-          [[ "$latest_release" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          echo "upstream_release=$latest_release" >> "$GITHUB_OUTPUT"
-      - name: Get the latest release from our repository
-        id: get_current_release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          tags=$(gh api /orgs/skyscrapers/packages/container/actions-runner/versions --jq '.[0].metadata.container.tags[]')
-          latest_tag=$(echo "$tags" | grep -v latest | sort -rV | head -n 1)
-          echo "Current release: $latest_tag"
-          echo "current_release=$latest_tag" >> "$GITHUB_OUTPUT"
-      - name: Compare releases
-        id: compare_releases
-        env:
-          UPSTREAM_RELEASE: ${{ steps.fetch_release.outputs.upstream_release }}
-          CURRENT_RELEASE: ${{ steps.get_current_release.outputs.current_release }}
-        run: |
-          if [ "$UPSTREAM_RELEASE" != "$CURRENT_RELEASE" ]; then
-            echo "New release found: $UPSTREAM_RELEASE"
-            echo "new_release=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "No new release found"
-            echo "new_release=false" >> "$GITHUB_OUTPUT"
+          base=$(grep -E '^FROM ' actions-runner/Dockerfile)
+          echo "Base image: $base"
+          if ! [[ "$base" =~ ^FROM\ ghcr\.io/actions/actions-runner:([0-9]+\.[0-9]+\.[0-9]+)@sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::The base image must be pinned as <version>@sha256:<digest>"
+            exit 1
           fi
+          echo "tag=v${BASH_REMATCH[1]}" >> "$GITHUB_OUTPUT"
       # Push a verification candidate first; it is promoted to the release tags
       # only after every platform is confirmed runnable (see below). Runners
       # consume :latest / the version tag, never :staging.
       - name: Build and push the verification candidate
         id: build
-        if: steps.compare_releases.outputs.new_release == 'true'  || github.event_name == 'push'
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
@@ -108,7 +83,6 @@ jobs:
       # to run, and the ELF e_machine byte (offset 18: 62=x86-64, 183=aarch64) of
       # the entrypoint interpreter and the downloaded CLIs must match it too.
       - name: Verify each platform before promoting
-        if: steps.compare_releases.outputs.new_release == 'true'  || github.event_name == 'push'
         env:
           IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:staging
         run: |
@@ -137,14 +111,13 @@ jobs:
       # Re-tag the verified manifest list (no rebuild) to the tags runners use.
       - name: Promote verified image to release tags
         id: promote
-        if: steps.compare_releases.outputs.new_release == 'true'  || github.event_name == 'push'
         env:
-          UPSTREAM_RELEASE: ${{ steps.fetch_release.outputs.upstream_release }}
+          TAG: ${{ steps.release.outputs.tag }}
         run: |
           set -euo pipefail
           docker buildx imagetools create \
             --tag "${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest" \
-            --tag "${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${UPSTREAM_RELEASE}" \
+            --tag "${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${TAG}" \
             "${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:staging"
 
       # Signed (Sigstore) provenance, kept in GitHub's attestation store rather than
@@ -158,6 +131,17 @@ jobs:
         with:
           subject-name: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
           subject-digest: ${{ steps.build.outputs.digest }}
+      - name: Record the published digest
+        if: steps.promote.outcome == 'success'
+        env:
+          TAG: ${{ steps.release.outputs.tag }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          {
+            echo "## $REGISTRY/$IMAGE_NAME"
+            echo
+            echo "Pin: \`$TAG@$DIGEST\`"
+          } >> "$GITHUB_STEP_SUMMARY"
 
   # Runs in its own job so the webhook secret never shares a runner with the
   # build. The `slack` environment only releases it to master.

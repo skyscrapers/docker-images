@@ -7,8 +7,6 @@ on:
       - ".github/workflows/publish-eip-assigner-image.yml"
     branches:
       - master
-  schedule:
-    - cron: "0 0 * * *" # Run every day at midnight
 
 env:
   REGISTRY: ghcr.io
@@ -24,9 +22,11 @@ jobs:
       packages: write # push the image to GHCR and read its tags
       id-token: write # sign the provenance attestation (Sigstore)
       attestations: write # store the provenance attestation
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
     steps:
       - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
           persist-credentials: false
       - name: Set up QEMU #emulation support with QEMU to be able to build against more platforms.
@@ -39,7 +39,13 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Build and push the container to GitHub Container Registry using the latest tag
+      # The image has no upstream release to follow, so the run number versions it:
+      # every publish gets a new, higher semver tag. Renaming this workflow file
+      # resets the run number: raise the minor version when you do.
+      - name: Set the version tag
+        id: version
+        run: echo "tag=v1.0.$GITHUB_RUN_NUMBER" >> "$GITHUB_OUTPUT"
+      - name: Build and push the container to GitHub Container Registry
         id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
@@ -50,6 +56,7 @@ jobs:
             linux/arm64
           tags: |
             ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest
+            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ steps.version.outputs.tag }}
           push: true
           provenance: false
       # Signed (Sigstore) provenance, kept in GitHub's attestation store rather than
@@ -61,13 +68,23 @@ jobs:
         with:
           subject-name: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
           subject-digest: ${{ steps.build.outputs.digest }}
+      - name: Record the published digest
+        if: steps.build.outcome == 'success'
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          {
+            echo "## $REGISTRY/$IMAGE_NAME"
+            echo
+            echo "Pin: \`$TAG@$DIGEST\`"
+          } >> "$GITHUB_STEP_SUMMARY"
 
   # Runs in its own job so the webhook secret never shares a runner with the
-  # build. The `slack` environment only releases it to master. This image
-  # rebuilds every night, so only failures are worth a message.
+  # build. The `slack` environment only releases it to master.
   notify:
     needs: build-latest
-    if: failure()
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     environment: slack
     permissions: {}
@@ -76,8 +93,8 @@ jobs:
         env:
           SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
           TEXT: >-
-            :x: Failed to build
-            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest
+            ${{ needs.build-latest.result == 'success' && ':white_check_mark: Published' || ':x: Failed to build' }}
+            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ needs.build-latest.outputs.tag || 'latest' }}
             (<${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}|run>)
         run: |
           jq -n --arg text "$TEXT" '{text: $text}' |
