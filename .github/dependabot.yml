@@ -1,0 +1,11 @@
+version: 2
+updates:
+  # Only the images whose FROM lines are literal `tag@digest` references.
+  - package-ecosystem: docker
+    directories:
+      - /actions-runner
+      - /eip-assigner
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: chore

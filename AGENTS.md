@@ -7,6 +7,8 @@ This repo is public. Keep customer names and platform internals out of code, com
 - Look up upstream releases with an authenticated `gh api ... --jq .tag_name` (`GH_TOKEN: ${{ github.token }}`). Never use an unauthenticated `curl` to the GitHub API: the shared runner rate limit makes it return `null`, and the build then pulls a `:null` tag.
 - Guard every resolved version with `^v[0-9]+\.[0-9]+\.[0-9]+$` before writing it to `$GITHUB_OUTPUT`. Pass step outputs into `run:` through `env:`, never inline `${{ }}`.
 - The default shell is `bash -e` without pipefail, so assign a `gh` call on its own line before piping its output.
+- `actions-runner` and `eip-assigner` have no nightly build: a merge publishes them. Keep their `FROM` lines as literal `tag@sha256:...` references with a plain semver tag, or Dependabot can't bump them (it skips `ARG` versions and tags such as `opentofu_v1.2.3`).
+- `actions-runner` takes its version tag from its `FROM` line, not from the GitHub API.
 - Terragrunt tags are `opentofu_<version>`. Compare against that prefix, or the image rebuilds every night.
 - Atlantis copies tofu, terragrunt and sops `--from` a `terragrunt:opentofu_<ver>` tag. Both images build in parallel on push, so bump that tag in a separate PR, merged after the terragrunt image has republished it.
 - Pin actions to a full commit SHA with a `# vX.Y.Z` comment.
